@@ -50,9 +50,11 @@ jobs:
           composer install --no-plugins --no-scripts --no-interaction --prefer-dist
           composer check-platform-reqs
           if test -f artisan; then
-            export APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory: CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync
+            export APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE="$RUNNER_TEMP/security-test.sqlite" CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync
+            touch "$DB_DATABASE"
             export APP_KEY="base64:$(openssl rand -base64 32)"
             php artisan package:discover
+            php artisan migrate --force
             php artisan test
           elif test -f vendor/bin/phpunit; then
             vendor/bin/phpunit
