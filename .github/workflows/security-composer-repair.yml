@@ -1,0 +1,90 @@
+name: Repair audited PHP dependencies
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/security-composer-repair.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: security-dependency-repair
+  cancel-in-progress: false
+jobs:
+  audit-and-build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Audit, update and test PHP dependencies
+        shell: bash
+        run: |
+          php -v
+          composer --version
+          composer audit --locked --format=json > /tmp/composer-before.json || true
+          php -r '$a=json_decode(file_get_contents("/tmp/composer-before.json"),true,512,JSON_THROW_ON_ERROR); if(!isset($a["advisories"]))throw new Exception("Audit unavailable"); foreach(array_keys($a["advisories"]) as $p){if(!preg_match("~^[a-z0-9_.-]+/[a-z0-9_.-]+$~i",$p))throw new Exception("Invalid package"); echo $p,PHP_EOL;}' > /tmp/affected-packages
+          mapfile -t packages < /tmp/affected-packages
+          if [ "${#packages[@]}" -gt 0 ]; then
+            composer update "${packages[@]}" --with-all-dependencies --no-install --no-plugins --no-scripts --no-interaction --prefer-dist
+          fi
+          composer audit --locked --format=json > /tmp/composer-after.json || true
+          php -r '$a=json_decode(file_get_contents("/tmp/composer-before.json"),true,512,JSON_THROW_ON_ERROR); $b=json_decode(file_get_contents("/tmp/composer-after.json"),true,512,JSON_THROW_ON_ERROR); if(!isset($a["advisories"],$b["advisories"]))throw new Exception("Audit unavailable"); $count=fn($v)=>array_sum(array_map("count",$v["advisories"])); echo "Composer advisories: before=",$count($a)," after=",$count($b),PHP_EOL; if($count($b)>$count($a))throw new Exception("Audit regressed");'
+          if test -f package-lock.json; then
+            npm audit --json > /tmp/npm-before.json || true
+            npm audit fix --package-lock-only --ignore-scripts --no-fund || true
+            npm audit --json > /tmp/npm-after.json || true
+            node -e 'const fs=require("fs"); const a=JSON.parse(fs.readFileSync("/tmp/npm-before.json"));const b=JSON.parse(fs.readFileSync("/tmp/npm-after.json"));const x=a.metadata?.vulnerabilities,y=b.metadata?.vulnerabilities;if(!x||!y)throw Error("Audit unavailable");console.log({before:x,after:y});if(y.critical>x.critical||y.high>x.high||y.total>x.total)throw Error("Audit regressed");'
+            npm ci --ignore-scripts --no-fund
+            npm run build --if-present
+          elif test -f package.json; then
+            npm install --ignore-scripts --no-package-lock --no-fund
+            npm run build --if-present
+          fi
+          composer install --no-plugins --no-scripts --no-interaction --prefer-dist
+          composer check-platform-reqs
+          if test -f artisan; then
+            export APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory: CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync
+            export APP_KEY="base64:$(openssl rand -base64 32)"
+            php artisan package:discover
+            php artisan test
+          elif test -f vendor/bin/phpunit; then
+            vendor/bin/phpunit
+          fi
+          git diff --check
+          git diff -- composer.lock package.json package-lock.json > /tmp/dependency-fix.patch
+          test -s /tmp/dependency-fix.patch
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-fix
+          path: /tmp/dependency-fix.patch
+  apply-verified-fix:
+    needs: audit-and-build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dependency-fix
+          path: /tmp/dependency-fix
+      - name: Commit verified dependency changes
+        shell: bash
+        run: |
+          git apply --check /tmp/dependency-fix/dependency-fix.patch
+          git apply /tmp/dependency-fix/dependency-fix.patch
+          git add -- composer.lock
+          if test -f package-lock.json; then git add -- package.json package-lock.json; fi
+          git diff --cached --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix(security): apply audited PHP and npm dependency updates"
+          git push origin HEAD:main
